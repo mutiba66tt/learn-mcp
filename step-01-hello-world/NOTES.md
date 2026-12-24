@@ -3,7 +3,7 @@ Live server: https://learn-mcp-step-01.mutiba-mcp.workers.dev/mcp
 # Step 01 notes: Hello World
 
 Route:  FDE Hackathon
-Hours: in class _0__ · at home _8__ · total __8_
+Hours: in class 0 · at home 8 · total 8
 
 ## What I built and how to run it
 
