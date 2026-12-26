@@ -1,5 +1,5 @@
-import { exports } from "cloudflare:workers";
-import { expect, it } from "vitest";
+import { env, exports } from "cloudflare:workers";
+import { expect, it, vi } from "vitest";
 
 // structuredContent differs per tool, so the test leaves it untyped (any).
 type ToolResult = { content: { text: string }[]; structuredContent?: any; isError?: boolean };
@@ -86,4 +86,23 @@ it("tells hosts which tools only read and which one destroys", async () => {
     create_note: [false, false],
     delete_note: [false, true],
   });
+});
+
+it("says what to do next when input or storage goes wrong", async () => {
+  const message = async (name: string, args: Record<string, unknown>) => {
+    const out = await call(name, args);
+    expect(out.isError).toBe(true);
+    return out.content[0]!.text;
+  };
+
+  expect(await message("get_note", { id: "Call with Ali" })).toContain("Call list_notes");
+  expect(await message("create_note", { title: "x", body: "x", tag: "urgent" })).toContain("follow_up");
+
+  // Storage fails: the model gets advice, not the internal error.
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(env.NOTES, "put").mockRejectedValue(new Error("KV PUT failed: 429"));
+  const failed = await message("create_note", { title: "x", body: "x" });
+  expect(failed).toContain("Check with list_notes");
+  expect(failed).not.toContain("429");
+  vi.restoreAllMocks();
 });

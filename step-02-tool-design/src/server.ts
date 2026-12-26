@@ -5,10 +5,16 @@ import * as z from "zod";
 const PREFIX = "note:";
 const TAGS = ["general", "call", "meeting", "follow_up"] as const;
 
+const BAD_ID = "Send the note's ID, not its title. Call list_notes to get the IDs.";
 const noteId = z
-  .string()
-  .regex(/^\d{13}-[0-9a-f]{8}$/, "Not a note ID. Call list_notes to get the IDs.")
+  .string({ error: BAD_ID })
+  .regex(/^\d{13}-[0-9a-f]{8}$/, BAD_ID)
   .describe("The note's ID exactly as list_notes or create_note returned it, not its title");
+
+// Messages for input that breaks a rule. Each says what to send instead.
+const LIMIT = "Use a whole number from 1 to 50 for limit, or leave it out to get 20.";
+const TITLE = "Give a title of 1 to 100 characters. Shorten it, or make one from the note text.";
+const BODY = "Give the note text, 1 to 4000 characters. Split longer text into several notes.";
 
 // What the tools return. One schema gives the TypeScript type, the run-time check
 // and the JSON Schema that clients see.
@@ -46,9 +52,23 @@ function result<T extends Record<string, unknown>>(text: string, structuredConte
   return { content: [{ type: "text" as const, text }], structuredContent };
 }
 
+function failure(text: string) {
+  return { content: [{ type: "text" as const, text }], isError: true as const };
+}
+
 function notFound(id: string) {
-  const text = `No note has the ID "${id}". Call list_notes to find the right one.`;
-  return { content: [{ type: "text" as const, text }], isError: true };
+  return failure(`No note has the ID "${id}". It may have been deleted. Call list_notes to find the right one.`);
+}
+
+// KV can fail or refuse a request. Log the real error for us, and give the model
+// advice it can act on instead of an internal message.
+async function guard<T>(advice: string, run: () => Promise<T>) {
+  try {
+    return await run();
+  } catch (error) {
+    console.error(error);
+    return failure(advice);
+  }
 }
 
 const oneLine = (note: z.infer<typeof noteSummary>) =>
@@ -66,7 +86,13 @@ export function createServer(): McpServer {
       description:
         "List account notes, newest first, as short summaries: ID, title, tag and date, without the note text. Use it when the user asks to see, find or check their notes, and to get a note's ID. To read what a note says, call get_note.",
       inputSchema: z.object({
-        limit: z.number().int().min(1).max(50).default(20).describe("How many notes to return in one page"),
+        limit: z
+          .number({ error: LIMIT })
+          .int(LIMIT)
+          .min(1, LIMIT)
+          .max(50, LIMIT)
+          .default(20)
+          .describe("How many notes to return in one page"),
         cursor: z
           .string()
           .max(1024)
@@ -80,13 +106,21 @@ export function createServer(): McpServer {
       annotations: READ,
     },
     async ({ limit, cursor }) => {
-      const page = await env.NOTES.list<Summary>({ prefix: PREFIX, limit, cursor });
-      const notes = page.keys.map((key) => ({ id: key.name.slice(PREFIX.length), ...(key.metadata ?? UNKNOWN) }));
-      const nextCursor = page.list_complete ? undefined : page.cursor;
+      const advice = cursor
+        ? "Could not read that page. Call list_notes again without a cursor."
+        : "Could not read the notes. Nothing was changed. Try again in a minute.";
+      return guard(advice, async () => {
+        const page = await env.NOTES.list<Summary>({ prefix: PREFIX, limit, cursor });
+        const notes = page.keys.map((key) => ({ id: key.name.slice(PREFIX.length), ...(key.metadata ?? UNKNOWN) }));
+        const nextCursor = page.list_complete ? undefined : page.cursor;
 
-      const lines = notes.length === 0 ? ["No notes found."] : notes.map((note) => `- ${oneLine(note)}`);
-      if (nextCursor) lines.push(`There are more notes. Next cursor: ${nextCursor}`);
-      return result(lines.join("\n"), { notes, nextCursor });
+        const empty = cursor
+          ? "No notes on this page. Call list_notes without a cursor to start from the newest."
+          : "No notes found.";
+        const lines = notes.length === 0 ? [empty] : notes.map((note) => `- ${oneLine(note)}`);
+        if (nextCursor) lines.push(`There are more notes. Next cursor: ${nextCursor}`);
+        return result(lines.join("\n"), { notes, nextCursor });
+      });
     },
   );
 
@@ -100,12 +134,13 @@ export function createServer(): McpServer {
       outputSchema: noteSummary.extend({ body: z.string() }),
       annotations: READ,
     },
-    async ({ id }) => {
-      const { value, metadata } = await env.NOTES.getWithMetadata<Summary>(PREFIX + id);
-      if (value === null) return notFound(id);
-      const note = { id, ...(metadata ?? UNKNOWN), body: value };
-      return result(`${oneLine(note)}\n\n${value}`, note);
-    },
+    async ({ id }) =>
+      guard("Could not read the note. Nothing was changed. Try again in a minute.", async () => {
+        const { value, metadata } = await env.NOTES.getWithMetadata<Summary>(PREFIX + id);
+        if (value === null) return notFound(id);
+        const note = { id, ...(metadata ?? UNKNOWN), body: value };
+        return result(`${oneLine(note)}\n\n${value}`, note);
+      }),
   );
 
   server.registerTool(
@@ -115,22 +150,34 @@ export function createServer(): McpServer {
       description:
         "Save a new account note, for example what was said on a call or what to follow up. Use it when the user asks to note, save, record or remember something about a customer or account. It does not change existing notes.",
       inputSchema: z.object({
-        title: z.string().trim().min(1).max(100).describe("Short title, for example 'Call with Ali, Karachi Foods'"),
-        body: z.string().trim().min(1).max(4000).describe("The note text, in the user's own words"),
+        title: z
+          .string({ error: TITLE })
+          .trim()
+          .min(1, TITLE)
+          .max(100, TITLE)
+          .describe("Short title, for example 'Call with Ali, Karachi Foods'"),
+        body: z
+          .string({ error: BODY })
+          .trim()
+          .min(1, BODY)
+          .max(4000, BODY)
+          .describe("The note text, in the user's own words"),
         tag: z
-          .enum(TAGS)
+          .enum(TAGS, { error: `Use one of these tags: ${TAGS.join(", ")}. Leave tag out for general.` })
           .default("general")
           .describe("call, meeting or follow_up (something still to do); general for anything else"),
       }),
       outputSchema: noteSummary,
       annotations: CREATE,
     },
-    async ({ title, body, tag }) => {
-      const id = newNoteId();
-      const metadata: Summary = { title, tag, createdAt: new Date().toISOString() };
-      await env.NOTES.put(PREFIX + id, body, { metadata });
-      return result(`Saved note "${title}" with ID ${id}.`, { id, ...metadata });
-    },
+    async ({ title, body, tag }) =>
+      // A failed write may still have landed, so a blind retry could save it twice.
+      guard("The note may not have been saved. Check with list_notes before saving it again.", async () => {
+        const id = newNoteId();
+        const metadata: Summary = { title, tag, createdAt: new Date().toISOString() };
+        await env.NOTES.put(PREFIX + id, body, { metadata });
+        return result(`Saved note "${title}" with ID ${id}.`, { id, ...metadata });
+      }),
   );
 
   server.registerTool(
@@ -143,12 +190,13 @@ export function createServer(): McpServer {
       outputSchema: z.object({ id: z.string(), deleted: z.literal(true) }),
       annotations: DELETE,
     },
-    async ({ id }) => {
-      // KV's delete succeeds even for a missing key, so look first.
-      if ((await env.NOTES.get(PREFIX + id)) === null) return notFound(id);
-      await env.NOTES.delete(PREFIX + id);
-      return result(`Deleted note ${id}.`, { id, deleted: true as const });
-    },
+    async ({ id }) =>
+      guard("The note may not have been deleted. Check with list_notes, then try again in a minute.", async () => {
+        // KV's delete succeeds even for a missing key, so look first.
+        if ((await env.NOTES.get(PREFIX + id)) === null) return notFound(id);
+        await env.NOTES.delete(PREFIX + id);
+        return result(`Deleted note ${id}.`, { id, deleted: true as const });
+      }),
   );
 
   return server;
