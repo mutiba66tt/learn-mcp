@@ -1,11 +1,12 @@
 import { exports } from "cloudflare:workers";
 import { expect, it } from "vitest";
 
-type ToolResult = { content: { text: string }[]; isError?: boolean };
+// structuredContent differs per tool, so the test leaves it untyped (any).
+type ToolResult = { content: { text: string }[]; structuredContent?: any; isError?: boolean };
 
 // One tools/call request in the 2026-07-28 style: there is no handshake, so each
 // request carries its own protocol version and client details.
-async function call(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+async function rpc(method: string, params: Record<string, unknown>, headers: Record<string, string> = {}) {
   const response = await exports.default.fetch("http://localhost/mcp", {
     method: "POST",
     headers: {
@@ -14,16 +15,15 @@ async function call(name: string, args: Record<string, unknown>): Promise<ToolRe
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": "2026-07-28",
-      "Mcp-Method": "tools/call",
-      "Mcp-Name": name,
+      "Mcp-Method": method,
+      ...headers,
     },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 1,
-      method: "tools/call",
+      method,
       params: {
-        name,
-        arguments: args,
+        ...params,
         _meta: {
           "io.modelcontextprotocol/protocolVersion": "2026-07-28",
           "io.modelcontextprotocol/clientInfo": { name: "test", version: "1.0.0" },
@@ -37,10 +37,13 @@ async function call(name: string, args: Record<string, unknown>): Promise<ToolRe
   // The reply is either plain JSON or one server-sent event with a "data:" line.
   const body = await response.text();
   const json = body.startsWith("{") ? body : body.split("\n").find((line) => line.startsWith("data: "))!.slice(6);
-  return (JSON.parse(json) as { result: ToolResult }).result;
+  return JSON.parse(json).result;
 }
 
-const read = (result: ToolResult) => JSON.parse(result.content[0]!.text);
+const call = (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
+  rpc("tools/call", { name, arguments: args }, { "Mcp-Name": name });
+
+const read = (result: ToolResult) => result.structuredContent;
 
 // The tests use a simulated KV on this computer, never the real namespace.
 it("creates, lists, reads and deletes notes", async () => {
@@ -57,6 +60,8 @@ it("creates, lists, reads and deletes notes", async () => {
   expect(secondPage.notes).toMatchObject([{ title: "First", tag: "general" }]);
 
   const { id } = firstPage.notes[0];
+  // The text on its own must still carry what the model needs.
+  expect((await call("get_note", { id })).content[0]!.text).toContain("Wants a price list on Friday");
   expect(read(await call("get_note", { id })).body).toBe("Wants a price list on Friday");
 
   expect((await call("delete_note", { id })).isError).toBeUndefined();
@@ -68,4 +73,17 @@ it("refuses input that breaks the schema", async () => {
   expect((await call("create_note", { title: "", body: "x" })).isError).toBe(true);
   expect((await call("create_note", { title: "x", body: "x", tag: "urgent" })).isError).toBe(true);
   expect((await call("get_note", { id: "Second" })).isError).toBe(true);
+});
+
+it("tells hosts which tools only read and which one destroys", async () => {
+  const { tools } = await rpc("tools/list", {});
+  const hints = Object.fromEntries(
+    tools.map((tool: any) => [tool.name, [tool.annotations.readOnlyHint, tool.annotations.destructiveHint ?? null]]),
+  );
+  expect(hints).toEqual({
+    list_notes: [true, null],
+    get_note: [true, null],
+    create_note: [false, false],
+    delete_note: [false, true],
+  });
 });

@@ -5,14 +5,34 @@ import * as z from "zod";
 const PREFIX = "note:";
 const TAGS = ["general", "call", "meeting", "follow_up"] as const;
 
-// What list_notes needs is stored as KV metadata, so listing never has to read
-// every note's full text.
-type Summary = { title: string; tag: (typeof TAGS)[number]; createdAt: string };
-
 const noteId = z
   .string()
   .regex(/^\d{13}-[0-9a-f]{8}$/, "Not a note ID. Call list_notes to get the IDs.")
   .describe("The note's ID exactly as list_notes or create_note returned it, not its title");
+
+// What the tools return. One schema gives the TypeScript type, the run-time check
+// and the JSON Schema that clients see.
+const noteSummary = z.object({
+  id: z.string(),
+  title: z.string(),
+  tag: z.enum(TAGS),
+  createdAt: z.string().describe("When the note was saved, ISO 8601 in UTC"),
+});
+
+// What list_notes needs is stored as KV metadata, so listing never has to read
+// every note's full text.
+type Summary = Omit<z.infer<typeof noteSummary>, "id">;
+
+// Only create_note writes notes, but a key added by hand would have no metadata.
+const UNKNOWN: Summary = { title: "(untitled)", tag: "general", createdAt: "" };
+
+// Hints for the host, not a security control. None of these tools reaches outside
+// this server, so openWorldHint is false for all of them.
+const READ = { readOnlyHint: true, openWorldHint: false };
+// Adds a note without touching others. Calling it twice saves two notes.
+const CREATE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+// Removes a note for good. Calling it again changes nothing more.
+const DELETE = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
 
 // KV lists keys in alphabetical order, so the ID starts with a countdown: a newer
 // note gets a smaller number and is listed first.
@@ -21,13 +41,18 @@ function newNoteId(): string {
   return `${countdown}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-function text(value: string) {
-  return { content: [{ type: "text" as const, text: value }] };
+// A short text for people, plus the same facts as data for code and the model.
+function result<T extends Record<string, unknown>>(text: string, structuredContent: T) {
+  return { content: [{ type: "text" as const, text }], structuredContent };
 }
 
 function notFound(id: string) {
-  return { ...text(`No note has the ID "${id}". Call list_notes to find the right one.`), isError: true };
+  const text = `No note has the ID "${id}". Call list_notes to find the right one.`;
+  return { content: [{ type: "text" as const, text }], isError: true };
 }
+
+const oneLine = (note: z.infer<typeof noteSummary>) =>
+  `${note.title} [${note.tag}] ${note.createdAt.slice(0, 10)} (ID ${note.id})`;
 
 // The handler calls this for every request, so no request ever shares a server
 // with another one.
@@ -48,12 +73,20 @@ export function createServer(): McpServer {
           .optional()
           .describe("The next cursor from the previous page. Leave it out for the first page."),
       }),
+      outputSchema: z.object({
+        notes: z.array(noteSummary),
+        nextCursor: z.string().optional().describe("Present only when there are more notes"),
+      }),
+      annotations: READ,
     },
     async ({ limit, cursor }) => {
       const page = await env.NOTES.list<Summary>({ prefix: PREFIX, limit, cursor });
-      const notes = page.keys.map((key) => ({ id: key.name.slice(PREFIX.length), ...key.metadata }));
+      const notes = page.keys.map((key) => ({ id: key.name.slice(PREFIX.length), ...(key.metadata ?? UNKNOWN) }));
       const nextCursor = page.list_complete ? undefined : page.cursor;
-      return text(JSON.stringify({ notes, nextCursor }));
+
+      const lines = notes.length === 0 ? ["No notes found."] : notes.map((note) => `- ${oneLine(note)}`);
+      if (nextCursor) lines.push(`There are more notes. Next cursor: ${nextCursor}`);
+      return result(lines.join("\n"), { notes, nextCursor });
     },
   );
 
@@ -64,11 +97,14 @@ export function createServer(): McpServer {
       description:
         "Read one note's full text by its ID. Use it when the user asks what a note says or wants its details. If you do not have the ID, call list_notes first.",
       inputSchema: z.object({ id: noteId }),
+      outputSchema: noteSummary.extend({ body: z.string() }),
+      annotations: READ,
     },
     async ({ id }) => {
       const { value, metadata } = await env.NOTES.getWithMetadata<Summary>(PREFIX + id);
       if (value === null) return notFound(id);
-      return text(JSON.stringify({ id, ...metadata, body: value }));
+      const note = { id, ...(metadata ?? UNKNOWN), body: value };
+      return result(`${oneLine(note)}\n\n${value}`, note);
     },
   );
 
@@ -86,12 +122,14 @@ export function createServer(): McpServer {
           .default("general")
           .describe("call, meeting or follow_up (something still to do); general for anything else"),
       }),
+      outputSchema: noteSummary,
+      annotations: CREATE,
     },
     async ({ title, body, tag }) => {
       const id = newNoteId();
       const metadata: Summary = { title, tag, createdAt: new Date().toISOString() };
       await env.NOTES.put(PREFIX + id, body, { metadata });
-      return text(`Saved note "${title}" with ID ${id}.`);
+      return result(`Saved note "${title}" with ID ${id}.`, { id, ...metadata });
     },
   );
 
@@ -102,12 +140,14 @@ export function createServer(): McpServer {
       description:
         "Permanently delete one note by its ID. It cannot be undone. Use it only when the user asks to delete or remove a note. If you do not have the ID, call list_notes first.",
       inputSchema: z.object({ id: noteId }),
+      outputSchema: z.object({ id: z.string(), deleted: z.literal(true) }),
+      annotations: DELETE,
     },
     async ({ id }) => {
       // KV's delete succeeds even for a missing key, so look first.
       if ((await env.NOTES.get(PREFIX + id)) === null) return notFound(id);
       await env.NOTES.delete(PREFIX + id);
-      return text(`Deleted note ${id}.`);
+      return result(`Deleted note ${id}.`, { id, deleted: true as const });
     },
   );
 
