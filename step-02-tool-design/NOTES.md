@@ -91,11 +91,9 @@ Screenshots: [claude.png](claude.png) and [chatgpt.png](chatgpt.png). In the Cha
 - I stored notes in Workers KV, not in memory, because Cloudflare runs many copies of the Worker and a note kept in one copy would be missing in another.
 - I made delete_note a separate tool, so it can have its own destructive label and Claude asks before deleting.
 
-## Practice
-
-Practice:
 
 ## Reflection
 
 - What I learned: I learned to give each note an ID that starts with a countdown number, so newer notes are listed first. I built four tools: list_notes, get_note, create_note and delete_note.
-- What was hard, and how I got past it: It was moderately hard. The Cloudflare sign-in asked for 478 permissions, which worried me, so I signed out and signed in again with only f- What I will learn next on my own: I want to learn how sign-in works, because my server is public right now and anyone can delete notes.our permissions.
+- What was hard, and how I got past it: It was moderately hard. The Cloudflare sign-in asked for 478 permissions, which worried me, so I signed out and signed in again with only four permissions.
+- What I will learn next on my own: I want to learn how sign-in works, because my server is public right now and anyone can delete notes.
