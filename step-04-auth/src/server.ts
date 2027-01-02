@@ -1,6 +1,7 @@
-import { McpServer, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
+import { McpServer, requireScopes, ResourceNotFoundError, ResourceTemplate } from "@modelcontextprotocol/server";
 import { env } from "cloudflare:workers";
 import * as z from "zod";
+import type { Caller } from "./tenant.ts";
 
 const PREFIX = "note:";
 const TAGS = ["general", "call", "meeting", "follow_up"] as const;
@@ -44,6 +45,11 @@ const CREATE = { readOnlyHint: false, destructiveHint: false, idempotentHint: fa
 // Removes a note for good. Calling it again changes nothing more.
 const DELETE = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false };
 
+// What the app must have been allowed to do. A call without it gets a 403 that
+// names the scope, so the app can ask the user for it.
+const CAN_READ = requireScopes("notes:read");
+const CAN_WRITE = requireScopes("notes:write");
+
 // KV lists keys in alphabetical order, so the ID starts with a countdown: a newer
 // note gets a smaller number and is listed first.
 function newNoteId(): string {
@@ -80,7 +86,7 @@ const oneLine = (note: z.infer<typeof noteSummary>) =>
 
 // The handler calls this for every request, so no request ever shares a server
 // with another one.
-export function createServer(onNotesChanged: () => void): McpServer {
+export function createServer(caller: Caller, onNotesChanged: () => void): McpServer {
   const server = new McpServer({ name: "learn-mcp-step-04", version: "1.0.0" });
 
   // The same notes as resources, which the app or the user attaches to a chat.
@@ -91,6 +97,8 @@ export function createServer(onNotesChanged: () => void): McpServer {
       // The newest notes for resources/list. The SDK passes no page cursor to
       // this callback, so older notes are reached through the template only.
       list: async () => {
+        // Titles are note data too, and resources/list has no scope challenge.
+        if (!caller.scopes.includes("notes:read")) return { resources: [] };
         try {
           const page = await env.NOTES.list<Summary>({ prefix: PREFIX, limit: LISTED_RESOURCES });
           return {
@@ -110,7 +118,12 @@ export function createServer(onNotesChanged: () => void): McpServer {
         }
       },
     }),
-    { title: "Account note", description: "The text of one account note", mimeType: "text/plain" },
+    {
+      title: "Account note",
+      description: "The text of one account note",
+      mimeType: "text/plain",
+      scopeChallenge: CAN_READ,
+    },
     async (uri, { id }) => {
       // The ID comes from the caller, so check it before it becomes a KV key.
       if (typeof id !== "string" || !ID_PATTERN.test(id)) throw new ResourceNotFoundError(uri.href);
@@ -132,6 +145,7 @@ export function createServer(onNotesChanged: () => void): McpServer {
     "summarize_notes",
     {
       title: "Summarize my notes",
+      scopeChallenge: CAN_READ,
       description: "Summarize the account notes, all of them or only those with one tag",
       argsSchema: z.object({
         tag: z
@@ -179,6 +193,7 @@ export function createServer(onNotesChanged: () => void): McpServer {
         nextCursor: z.string().optional().describe("Present only when there are more notes"),
       }),
       annotations: READ,
+      scopeChallenge: CAN_READ,
     },
     async ({ limit, cursor }) => {
       const advice = cursor
@@ -208,6 +223,7 @@ export function createServer(onNotesChanged: () => void): McpServer {
       inputSchema: z.object({ id: noteId }),
       outputSchema: noteSummary.extend({ body: z.string() }),
       annotations: READ,
+      scopeChallenge: CAN_READ,
     },
     async ({ id }) =>
       guard("Could not read the note. Nothing was changed. Try again in a minute.", async () => {
@@ -244,6 +260,7 @@ export function createServer(onNotesChanged: () => void): McpServer {
       }),
       outputSchema: noteSummary,
       annotations: CREATE,
+      scopeChallenge: CAN_WRITE,
     },
     async ({ title, body, tag }) =>
       // A failed write may still have landed, so a blind retry could save it twice.
@@ -265,6 +282,7 @@ export function createServer(onNotesChanged: () => void): McpServer {
       inputSchema: z.object({ id: noteId }),
       outputSchema: z.object({ id: z.string(), deleted: z.literal(true) }),
       annotations: DELETE,
+      scopeChallenge: CAN_WRITE,
     },
     async ({ id }) =>
       guard("The note may not have been deleted. Check with list_notes, then try again in a minute.", async () => {

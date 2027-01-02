@@ -1,7 +1,9 @@
 import { createMcpHandler } from "agents/mcp/server";
 import { env, exports } from "cloudflare:workers";
-import { expect, it, vi } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { createServer } from "../src/server.ts";
+import type { Caller } from "../src/tenant.ts";
+import { signedInToken } from "./helpers.ts";
 
 // structuredContent differs per tool, so the test leaves it untyped (any).
 type ToolResult = { content: { text: string }[]; structuredContent?: any; isError?: boolean };
@@ -10,6 +12,12 @@ type ToolResult = { content: { text: string }[]; structuredContent?: any; isErro
 // request carries its own protocol version and client details.
 type Send = (request: Request) => Promise<Response>;
 const toWorker: Send = (request) => exports.default.fetch(request);
+
+// Every call through the Worker now needs a signed-in user.
+let token: string;
+beforeAll(async () => {
+  token = await signedInToken("notes@example.com", "10.1.0.1");
+});
 
 async function rpc(
   method: string,
@@ -23,6 +31,7 @@ async function rpc(
     headers: {
       // A real client always sends Host; a request built in a test does not.
       Host: "localhost",
+      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": "2026-07-28",
@@ -161,7 +170,8 @@ it("offers the summarize_notes prompt, with an optional tag", async () => {
 // two curl commands against `npm run dev`.
 it("asks to notify clients when a note is created or deleted, and only then", async () => {
   const changed = vi.fn();
-  const handler = createMcpHandler(() => createServer(changed));
+  const caller: Caller = { userId: "u", orgId: "o", role: "admin", scopes: ["notes:read", "notes:write"] };
+  const handler = createMcpHandler(() => createServer(caller, changed));
   const run = (name: string, args: Record<string, unknown>) =>
     rpc("tools/call", { name, arguments: args }, { "Mcp-Name": name }, (request) => handler.fetch(request));
 
