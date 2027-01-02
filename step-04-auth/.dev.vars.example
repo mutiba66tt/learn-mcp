@@ -1,0 +1,3 @@
+# Copy to .dev.vars and use your own random value. Never commit .dev.vars.
+BETTER_AUTH_SECRET=replace-with-a-long-random-value
+BETTER_AUTH_URL=http://localhost:5173
